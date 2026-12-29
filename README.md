@@ -76,11 +76,12 @@ key is kept forever. Without that, a very late event looks like a new
 window and silently overwrites a correct result with a one-sector
 fragment. This was a real bug, found by reconciliation.
 
-**Recovery.** Watermark, open windows, and tombstones are checkpointed
-periodically. Recovery is deliberately approximate: `raw_events` carries
-a unique constraint, so replaying events across the checkpoint boundary
-is a no-op. At-least-once delivery plus idempotent writes, which is what
-production systems actually ship instead of chasing exactly-once.
+**Recovery.** Each batch is one transaction: raw events, windows, late
+events, and a checkpoint of the watermark, open windows, and tombstones
+are saved together or not at all. Delivery is at-least-once, and a unique
+constraint on `raw_events` absorbs the repeats. An earlier version
+committed the raw events first. If it died before the checkpoint, the
+resumed run skipped those events as duplicates and silently lost laps.
 
 ## Quick start
 
@@ -142,7 +143,7 @@ python -m src.reconcile      # 97.9% — no watermark at all
 Crash recovery:
 
 ```bash
-python run_stream.py --crash-after 1500    # os._exit(137), no cleanup
+python run_stream.py --crash-after 1500    # os._exit(137) before the batch is committed
 python run_stream.py --resume
 python -m src.reconcile                    # still 100%
 ```

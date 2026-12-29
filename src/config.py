@@ -85,9 +85,6 @@ class RunConfig:
     # Replay speed multiplier: 20.0 means 20x faster than real time
     speed: float = 20.0
 
-    # Checkpoint every N processed events
-    checkpoint_every: int = 200
-
     def __post_init__(self) -> None:
         def check(name: str, lo: float, hi: float) -> None:
             value = getattr(self, name)
@@ -106,7 +103,6 @@ class RunConfig:
         check("allowed_lateness_s", 0.0, 3600.0)
         check("max_lateness_s", 0.0, 7200.0)
         check("speed", 0.1, 1000.0)
-        check("checkpoint_every", 1, 100_000)
 
         if self.max_lateness_s < self.allowed_lateness_s:
             raise ConfigError(
@@ -125,5 +121,4 @@ class RunConfig:
             "allowed_lateness_s": self.allowed_lateness_s,
             "max_lateness_s": self.max_lateness_s,
             "speed": self.speed,
-            "checkpoint_every": self.checkpoint_every,
         }

@@ -6,9 +6,8 @@ Snapshotted state:
   closed windows — retained amendable state within the horizon
   tombstones     — keys of every window closed so far
 
-Not snapshotted: raw_events. Those are already durable, and the unique
-constraint makes replaying them across the checkpoint boundary a no-op.
-That is why recovery can be approximate and still be correct.
+Not snapshotted: raw_events. They are committed in the same transaction
+as the checkpoint, so a stored event is always covered by a checkpoint.
 """
 from __future__ import annotations
 
@@ -66,7 +65,7 @@ async def load_latest(
             select open_windows
             from checkpoints
             where run_id = $1
-            order by created_at desc, id desc
+            order by id desc  -- not created_at: the server clock can step back
             limit 1
             """,
             uuid.UUID(run_id),

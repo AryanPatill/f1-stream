@@ -168,7 +168,7 @@ async def run_status(request: Request, run_id: str) -> dict:
                  where run_id = $1 and disposition = 'dropped_beyond_max_lateness')
                  as dropped,
               (select watermark from checkpoints where run_id = $1
-                 order by created_at desc, id desc limit 1) as watermark
+                 order by id desc limit 1) as watermark
             """,
             run_uuid,
         )

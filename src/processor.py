@@ -2,10 +2,9 @@
 with late data amended or side-output, and state checkpointed so a
 killed process resumes without loss or double-counting.
 
-Recovery is approximate on purpose. raw_events carries a unique
-constraint, so replaying events across the checkpoint boundary is a
-no-op. At-least-once delivery plus idempotent writes is what real
-systems ship, rather than chasing exactly-once.
+Each batch is one transaction: raw events, windows, late events and the
+checkpoint are saved together or not at all. Delivery is still
+at-least-once; the unique constraint on raw_events absorbs repeats.
 """
 from __future__ import annotations
 
@@ -210,7 +209,6 @@ async def run_processor(
     closed_total = 0
     max_lateness_seen = 0.0
     last_seq = start_from_seq
-    since_checkpoint = 0
     batch: list[tuple[int, Event]] = []
     exhausted = False
 
@@ -228,75 +226,84 @@ async def run_processor(
             events = [event for _, event in batch]
             last_seq = batch[-1][0]
 
-            new_keys = await insert_events(conn, run_id, events)
-            seen_in_batch: set[str] = set()
-            to_write: list[WindowState] = []
-            late_records: list[dict] = []
+            # One transaction for the raw events, windows and checkpoint. Saving the
+            # raw events first and alone loses data: after a crash, the resumed run
+            # skips them as duplicates and they never reach a window.
+            async with conn.transaction():
+                new_keys = await insert_events(conn, run_id, events)
+                seen_in_batch: set[str] = set()
+                to_write: list[WindowState] = []
+                late_records: list[dict] = []
 
-            for event in events:
-                if event.event_key not in new_keys or event.event_key in seen_in_batch:
-                    duplicates += 1
-                    continue
-                seen_in_batch.add(event.event_key)
-                processed += 1
+                for event in events:
+                    if event.event_key not in new_keys or event.event_key in seen_in_batch:
+                        duplicates += 1
+                        continue
+                    seen_in_batch.add(event.event_key)
+                    processed += 1
 
-                watermark.observe(event.event_time)
-                lateness = watermark.lateness_of(event.event_time)
-                if lateness > max_lateness_seen:
-                    max_lateness_seen = lateness
+                    watermark.observe(event.event_time)
+                    lateness = watermark.lateness_of(event.event_time)
+                    if lateness > max_lateness_seen:
+                        max_lateness_seen = lateness
 
-                if store.is_tombstoned(event.driver, event.lap):
-                    closed = store.find_closed(event.driver, event.lap)
+                    if store.is_tombstoned(event.driver, event.lap):
+                        closed = store.find_closed(event.driver, event.lap)
 
-                    if closed is None or watermark.is_droppable(event.event_time):
-                        dropped_late += 1
-                        late_records.append(
-                            {
-                                "event_key": event.event_key,
-                                "driver": event.driver,
-                                "lap": event.lap,
-                                "event_time": event.event_time,
-                                "lateness": lateness,
-                                "disposition": "dropped_beyond_max_lateness",
-                            }
-                        )
+                        if closed is None or watermark.is_droppable(event.event_time):
+                            dropped_late += 1
+                            late_records.append(
+                                {
+                                    "event_key": event.event_key,
+                                    "driver": event.driver,
+                                    "lap": event.lap,
+                                    "event_time": event.event_time,
+                                    "lateness": lateness,
+                                    "disposition": "dropped_beyond_max_lateness",
+                                }
+                            )
+                            continue
+
+                        if closed.add(event):
+                            closed.version += 1
+                            amended += 1
+                            to_write.append(closed)
+                            late_records.append(
+                                {
+                                    "event_key": event.event_key,
+                                    "driver": event.driver,
+                                    "lap": event.lap,
+                                    "event_time": event.event_time,
+                                    "lateness": lateness,
+                                    "disposition": "amended",
+                                }
+                            )
                         continue
 
-                    if closed.add(event):
-                        closed.version += 1
-                        amended += 1
-                        to_write.append(closed)
-                        late_records.append(
-                            {
-                                "event_key": event.event_key,
-                                "driver": event.driver,
-                                "lap": event.lap,
-                                "event_time": event.event_time,
-                                "lateness": lateness,
-                                "disposition": "amended",
-                            }
-                        )
-                    continue
+                    window, _ = store.route(event)
+                    window.add(event)
 
-                window, _ = store.route(event)
-                window.add(event)
+                ready = store.closable(watermark.value)
+                for window in ready:
+                    store.close(window)
+                    to_write.append(window)
+                closed_total += len(ready)
 
-            ready = store.closable(watermark.value)
-            for window in ready:
-                store.close(window)
-                to_write.append(window)
-            closed_total += len(ready)
+                store.evict_closed(watermark.value - config.max_lateness_s)
+                await write_windows(conn, run_id, to_write)
+                await write_late_events(conn, run_id, late_records)
 
-            store.evict_closed(watermark.value - config.max_lateness_s)
-            await write_windows(conn, run_id, to_write)
-            await write_late_events(conn, run_id, late_records)
+                if crash_after is not None and processed >= crash_after:
+                    print(" " * 80, end="\r")
+                    print(
+                        f"SIMULATED CRASH after {processed:,} events "
+                        f"(delivery {last_seq:,}). This batch is not committed."
+                    )
+                    print(f"   run_id: {run_id}")
+                    print("   resume with: python run_stream.py --resume", flush=True)
+                    os._exit(137)  # mimics SIGKILL: no cleanup, no finally
 
-            # Checkpoint AFTER the writes it describes are durable.
-            # The other order would claim progress not yet persisted.
-            since_checkpoint += len(events)
-            if since_checkpoint >= config.checkpoint_every:
                 await save(conn, run_id, watermark, store, last_seq)
-                since_checkpoint = 0
 
             batch.clear()
             print(
@@ -304,18 +311,6 @@ async def run_processor(
                 f"{closed_total:,} closed, {amended:,} amended",
                 end="\r",
             )
-
-            if crash_after is not None and processed >= crash_after:
-                await save(conn, run_id, watermark, store, last_seq)
-                print(" " * 80, end="\r")
-                print(
-                    f"SIMULATED CRASH after {processed:,} events "
-                    f"(delivery {last_seq:,}). State checkpointed."
-                )
-                print(f"   run_id: {run_id}")
-                print("   resume with: python run_stream.py --resume")
-                feeder.cancel()
-                os._exit(137)  # mimics SIGKILL: no cleanup, no finally
 
         watermark.advance_to_end()
         remaining = store.drain()
